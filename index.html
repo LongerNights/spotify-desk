@@ -1,0 +1,336 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spotify Desk</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#101214;color:#e8e8e8;font:14px/1.45 system-ui,Segoe UI,sans-serif}
+header{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:10px 16px;background:#181b1f;position:sticky;top:0;z-index:2}
+h1{font-size:16px;margin:0 14px 0 0}
+button,input,select,textarea{font:inherit;color:inherit;background:#22262b;border:1px solid #353a41;border-radius:6px;padding:6px 10px}
+button{cursor:pointer}button:hover{border-color:#1db954}
+button.on,button.go{background:#1db954;color:#000;border-color:#1db954}
+button.bad:hover{border-color:#e5484d}
+main{padding:16px;max-width:1100px;margin:auto}
+textarea{width:100%;box-sizing:border-box;min-height:160px;font-family:Consolas,monospace}
+table{width:100%;border-collapse:collapse;margin-top:8px}
+td,th{padding:5px 8px;border-bottom:1px solid #262a30;text-align:left;vertical-align:middle}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0;align-items:center}
+.dim{color:#9aa0a6}a{color:#1db954}
+#status{padding:4px 16px;color:#f5c451;min-height:20px}
+pre{background:#181b1f;padding:12px;overflow:auto;max-height:60vh;border-radius:8px}
+@media (max-width:640px){header{position:static}main{padding:10px}input,select,textarea,button{font-size:16px}
+input:not([type=checkbox]):not([type=range]):not([type=file]){max-width:100%}td,th{padding:5px 4px;overflow-wrap:anywhere}td .row{margin:0;gap:4px}}
+</style></head><body>
+<header><h1>Spotify Desk</h1><nav id="nav"></nav></header>
+<div id="status"></div><main id="main"></main>
+<script>
+"use strict";
+const REDIRECT = location.origin + location.pathname;
+const API = "https://api.spotify.com/v1";
+const SCOPES = ["playlist-read-private","playlist-read-collaborative","playlist-modify-private",
+ "playlist-modify-public","user-library-read","user-library-modify","user-top-read",
+ "user-read-recently-played","user-read-playback-state","user-modify-playback-state",
+ "user-follow-read","user-follow-modify","user-read-private"].join(" ");
+const store = {
+  get(k){ try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k){ try { localStorage.removeItem(k); } catch {} }
+};
+const $ = id => document.getElementById(id);
+const say = t => { $("status").textContent = t || ""; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* h("tag", {props}, ...children). Text is always inserted as text, never as HTML. */
+function h(tag, props, ...kids){
+  const e = document.createElement(tag);
+  for (const [k,v] of Object.entries(props || {})) {
+    if (k.startsWith("on")) e[k] = v; else if (v !== false && v != null) e[k] = v;
+  }
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c);
+  return e;
+}
+const run = fn => async (...a) => { try { say("Working..."); await fn(...a); if ($("status").textContent === "Working...") say(""); } catch (err) { say("Error: " + err.message); } };
+const btn = (label, fn, cls) => h("button", {className: cls || "", onclick: run(fn)}, label);
+const table = (heads, rows) => h("table", {}, h("tr", {}, heads.map(x => h("th", {}, x))), rows.map(r => h("tr", {}, r.map(c => h("td", {}, c)))));
+const link = x => x?.external_urls?.spotify ? h("a", {href:x.external_urls.spotify, target:"_blank", rel:"noopener"}, x.name) : (x?.name || "(unavailable)");
+const who = x => (x?.artists || []).map(a => a.name).join(", ") || x?.show?.name || x?.owner?.display_name || "";
+
+/* ---------- sign in (PKCE, no client secret) ---------- */
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+async function login(){
+  const id = store.get("clientId");
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(64)));
+  const state = b64(crypto.getRandomValues(new Uint8Array(16)));
+  store.set("pkce", {verifier, state});
+  const challenge = b64(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  location.href = "https://accounts.spotify.com/authorize?" + new URLSearchParams({
+    client_id:id, response_type:"code", redirect_uri:REDIRECT, state, scope:SCOPES,
+    code_challenge_method:"S256", code_challenge:challenge});
+}
+async function tokenRequest(body){
+  const r = await fetch("https://accounts.spotify.com/api/token", {method:"POST", body:new URLSearchParams(body)});
+  const j = await r.json();
+  if (!r.ok) { store.del("token"); throw new Error(j.error_description || j.error || "Sign-in failed"); }
+  const old = store.get("token") || {};
+  store.set("token", {access:j.access_token, refresh:j.refresh_token || old.refresh, expires:Date.now() + (j.expires_in - 60) * 1000});
+}
+async function api(method, path, body, tries = 0){
+  let t = store.get("token");
+  if (!t) throw new Error("Not signed in");
+  if (Date.now() > t.expires) {
+    await tokenRequest({grant_type:"refresh_token", refresh_token:t.refresh, client_id:store.get("clientId")});
+    t = store.get("token");
+  }
+  const url = path.startsWith("http") ? path : API + path;
+  if (!url.startsWith(API + "/")) throw new Error("Only Spotify API addresses are allowed");
+  const headers = {Authorization:"Bearer " + t.access};
+  if (body) headers["Content-Type"] = "application/json";
+  const r = await fetch(url, {method, headers, body: body ? JSON.stringify(body) : undefined});
+  if (r.status === 429 && tries < 4) {
+    const wait = Number(r.headers.get("Retry-After")) || 5 * (tries + 1);
+    if (wait > 120) throw new Error("Rate limited. Try again in about " + Math.ceil(wait/60) + " minutes.");
+    say("Rate limited, waiting " + wait + "s..."); await sleep(wait * 1000);
+    return api(method, path, body, tries + 1);
+  }
+  const text = await r.text();
+  let j = null; try { j = text ? JSON.parse(text) : null; } catch {}
+  if (!r.ok) throw new Error(r.status + " " + (j?.error?.message || text || r.statusText));
+  return j;
+}
+async function all(path, pick = x => x){
+  const out = []; let next = path;
+  while (next) { const page = pick(await api("GET", next)); out.push(...page.items); next = page.next; say("Loaded " + out.length); }
+  return out;
+}
+const chunks = (a, n) => Array.from({length:Math.ceil(a.length/n)}, (_,i) => a.slice(i*n, i*n+n));
+const lib = async (method, uris) => { for (const c of chunks(uris, 40)) await api(method, "/me/library?uris=" + encodeURIComponent(c.join(","))); };
+const addItems = async (id, uris) => { for (const c of chunks(uris, 100)) await api("POST", "/playlists/" + id + "/items", {uris:c}); };
+
+/* ---------- copy to share with people ---------- */
+async function copyList(title, tracks, withLinks){
+  const lines = tracks.filter(Boolean).map(t => who(t) + " - " + t.name + (withLinks && t.external_urls?.spotify ? "  " + t.external_urls.spotify : ""));
+  await navigator.clipboard.writeText(title + "\n" + lines.join("\n")); say("Copied " + lines.length + " songs.");
+}
+const shareButtons = (title, get) => [
+  btn("Copy list for friends", () => copyList(title, get(), false)),
+  btn("Copy list with links", () => copyList(title, get(), true))];
+
+/* ---------- Playlists ---------- */
+let playlists = [];
+async function viewPlaylists(m){
+  playlists = await all("/me/playlists?limit=50");
+  const name = h("input", {placeholder:"New playlist name"}), pub = h("input", {type:"checkbox"});
+  m.replaceChildren(
+    h("div", {className:"row"}, name, h("label", {}, pub, " public"), btn("Create", async () => {
+      if (!name.value.trim()) throw new Error("Type a name first");
+      await api("POST", "/me/playlists", {name:name.value.trim(), public:pub.checked}); await viewPlaylists(m); })),
+    table(["Playlist","Owner","Tracks",""], playlists.map(p => [link(p), who(p), String(p.items?.total ?? p.tracks?.total ?? ""),
+      btn("Open", () => openPlaylist(m, p))])));
+}
+async function openPlaylist(m, p){
+  const info = await api("GET", "/playlists/" + p.id);
+  const rows = (await all("/playlists/" + p.id + "/items?limit=50")).map(e => e.item || e.track);
+  const boxes = rows.map(() => h("input", {type:"checkbox"}));
+  const picked = () => rows.filter((t,i) => boxes[i].checked && t?.uri);
+  const reload = () => openPlaylist(m, p);
+  const name = h("input", {value:info.name}), desc = h("input", {value:info.description || "", placeholder:"Description", size:40});
+  const pos = h("input", {type:"number", min:1, max:rows.length, placeholder:"position", style:"width:90px"});
+  const move = async (from, before) => { await api("PUT", "/playlists/" + p.id + "/items", {range_start:from, insert_before:before, range_length:1}); await reload(); };
+  const sortBy = async key => {
+    if (rows.some(t => !t?.uri || t.is_local)) throw new Error("This playlist has local or unavailable tracks, which a rewrite would lose. Sort it in Spotify instead.");
+    if (!confirm("Rewrite this playlist in sorted order? 'Date added' values will reset.")) return;
+    const uris = [...rows].sort((a,b) => key(a).localeCompare(key(b))).map(t => t.uri);
+    store.set("backup:" + p.id, rows.map(t => t.uri));
+    await api("PUT", "/playlists/" + p.id + "/items", {uris:uris.slice(0,100)});
+    await addItems(p.id, uris.slice(100)); await reload(); };
+  const backup = store.get("backup:" + p.id);
+  m.replaceChildren(
+    h("div", {className:"row"}, btn("< Back", () => viewPlaylists(m)), h("h2", {}, link(info))),
+    h("div", {className:"row"}, name, desc,
+      btn("Save details", async () => { await api("PUT", "/playlists/" + p.id, {name:name.value, description:desc.value}); await reload(); }),
+      btn("Remove from my library", async () => { if (!confirm("Remove '" + info.name + "' from your library?")) return; await lib("DELETE", ["spotify:playlist:" + p.id]); await viewPlaylists(m); }, "bad")),
+    h("div", {className:"row"},
+      btn("Select all / none", () => { const on = !boxes.every(b => b.checked); boxes.forEach(b => b.checked = on); }),
+      btn("Select duplicates", () => { const seen = new Set(); rows.forEach((t,i) => { boxes[i].checked = seen.has(t?.uri); seen.add(t?.uri); }); }),
+      btn("Remove selected", async () => {
+        const uris = [...new Set(picked().map(t => t.uri))];
+        if (!uris.length) throw new Error("Nothing selected");
+        if (!confirm("Remove " + uris.length + " track(s)? Every copy of each is removed.")) return;
+        const keep = rows.filter((t,i) => uris.includes(t?.uri) && !boxes[i].checked).map(t => t.uri);
+        for (const c of chunks(uris, 100)) await api("DELETE", "/playlists/" + p.id + "/items", {items:c.map(uri => ({uri}))});
+        await addItems(p.id, [...new Set(keep)]);  /* put one copy back when only extras were ticked */
+        await reload(); }, "bad"),
+      pos, btn("Move selected there", async () => {
+        const idx = boxes.map((b,i) => b.checked ? i : -1).filter(i => i >= 0);
+        if (idx.length !== 1 || !pos.value) throw new Error("Tick exactly one track and enter a position");
+        const to = Math.min(rows.length, Math.max(1, Number(pos.value))) - 1;
+        await move(idx[0], to > idx[0] ? to + 1 : to); }),
+      btn("Sort by artist", () => sortBy(t => who(t) + " " + t.name)),
+      btn("Sort by title", () => sortBy(t => t.name)),
+      backup && btn("Undo last sort", async () => {
+        await api("PUT", "/playlists/" + p.id + "/items", {uris:backup.slice(0,100)});
+        await addItems(p.id, backup.slice(100)); store.del("backup:" + p.id); await reload(); })),
+    h("div", {className:"row"}, shareButtons(info.name, () => picked().length ? picked() : rows),
+      btn("Copy playlist link", async () => { await navigator.clipboard.writeText(info.external_urls?.spotify || "https://open.spotify.com/playlist/" + p.id); say("Link copied."); }),
+      h("span", {className:"dim"}, "Copies ticked songs, or all if none are ticked.")),
+    table(["","#","Title","Artist"], rows.map((t,i) => [boxes[i], String(i+1), link(t), who(t)])));
+}
+
+/* ---------- Paste in ---------- */
+const URI = /spotify:(track|episode):([A-Za-z0-9]{22})|open\.spotify\.com\/(?:intl-[a-z-]+\/)?(track|episode)\/([A-Za-z0-9]{22})/;
+async function resolveLine(line){
+  const u = line.match(URI);
+  if (u) return {line, uri:"spotify:" + (u[1]||u[3]) + ":" + (u[2]||u[4]), found:"exact link"};
+  const i = line.indexOf(" - ");
+  const q = i > 0 ? 'artist:"' + line.slice(0,i).replace(/"/g,"") + '" track:"' + line.slice(i+3).replace(/"/g,"") + '"' : line;
+  const search = async s => (await api("GET", "/search?type=track&limit=1&q=" + encodeURIComponent(s))).tracks.items[0];
+  const t = await search(q) || (i > 0 ? await search(line.replace(" - "," ")) : null);
+  return t ? {line, uri:t.uri, found:t.name + " / " + who(t)} : {line, uri:null, found:"NOT FOUND"};
+}
+async function viewPaste(m){
+  const mine = await all("/me/playlists?limit=50");
+  const me = await api("GET", "/me");
+  const box = h("textarea", {placeholder:"One song per line: a Spotify link, a spotify:track: URI, or Artist - Title"});
+  const target = h("select", {}, h("option", {value:""}, "New playlist..."), mine.filter(p => p.owner?.id === me.id || p.collaborative).map(p => h("option", {value:p.id}, p.name)));
+  const name = h("input", {placeholder:"Name for new playlist"}), out = h("div");
+  m.replaceChildren(h("h2", {}, "Paste songs in"), box, h("div", {className:"row"}, btn("Find songs", async () => {
+    const lines = box.value.split("\n").map(s => s.trim()).filter(Boolean);
+    const res = [];
+    for (const [n,l] of lines.entries()) { say("Matching " + (n+1) + " of " + lines.length); res.push(await resolveLine(l)); }
+    const boxes = res.map(r => h("input", {type:"checkbox", checked:!!r.uri, disabled:!r.uri}));
+    out.replaceChildren(h("div", {className:"row"}, target, name, btn("Add ticked songs", async () => {
+        const uris = res.filter((r,i) => boxes[i].checked).map(r => r.uri);
+        if (!uris.length) throw new Error("Nothing ticked");
+        let id = target.value;
+        if (!id) { if (!name.value.trim()) throw new Error("Name the new playlist"); id = (await api("POST", "/me/playlists", {name:name.value.trim(), public:false})).id; target.append(h("option", {value:id}, name.value.trim())); target.value = id; }
+        await addItems(id, uris); say("Added " + uris.length + " songs."); }, "go")),
+      table(["","You pasted","Matched"], res.map((r,i) => [boxes[i], r.line, r.found])));
+  }, "go")), out);
+}
+
+/* ---------- Data export (your downloaded files, never the API) ---------- */
+const exported = {};
+function readExport(j){
+  const fmt = (a,t,u) => a + " - " + t + (u ? " | " + u : "");
+  if (j.tracks) exported["Liked Songs"] = j.tracks.map(t => fmt(t.artist, t.track, t.uri));
+  for (const p of j.playlists || []) exported[p.name] = (p.items || []).filter(x => x.track).map(x => fmt(x.track.artistName, x.track.trackName, x.track.trackUri));
+}
+async function viewExport(m){
+  const out = h("div");
+  const size = h("input", {type:"number", value:500, min:50, style:"width:90px"});
+  const draw = () => out.replaceChildren(table(["List","Songs","Copy in parts"], Object.entries(exported).map(([n,l]) => [n, String(l.length),
+    h("div", {className:"row"}, chunks(l, Math.max(50, Number(size.value) || 500)).map((c,i,a) => btn("Part " + (i+1) + "/" + a.length, async () => {
+      await navigator.clipboard.writeText("List: " + n + " (part " + (i+1) + " of " + a.length + ")\n" + c.join("\n")); say("Copied " + c.length + " songs."); })))])));
+  m.replaceChildren(h("h2", {}, "Copy from your data export"),
+    h("p", {className:"dim"}, "Pick YourLibrary.json and your Playlist JSON files from Spotify's 'Download your data' zip. They are read in this tab only."),
+    h("div", {className:"row"}, h("input", {type:"file", accept:".json", multiple:true, onchange:run(async e => {
+      for (const f of e.target.files) readExport(JSON.parse(await f.text())); draw(); })}), "Songs per part", size), out);
+  size.onchange = draw; draw();
+}
+
+/* ---------- Search, library, stats ---------- */
+function actions(x){
+  return h("div", {className:"row"},
+    x.uri && btn("Save", () => lib("PUT", [x.uri])),
+    x.uri && btn("Unsave", () => lib("DELETE", [x.uri]), "bad"),
+    (x.type === "track" || x.type === "episode") && btn("Queue", () => api("POST", "/me/player/queue?uri=" + encodeURIComponent(x.uri))),
+    x.uri && x.type !== "audiobook" && btn("Play", () => api("PUT", "/me/player/play", x.type === "track" || x.type === "episode" ? {uris:[x.uri]} : {context_uri:x.uri})));
+}
+const items = list => table(["Name","By",""], list.filter(Boolean).map(x => [link(x), who(x), actions(x)]));
+async function viewSearch(m){
+  const q = h("input", {placeholder:"Search Spotify", size:40}), out = h("div");
+  const type = h("select", {}, ["track","artist","album","playlist","show","episode","audiobook"].map(x => h("option", {}, x)));
+  let offset = 0, found = [];
+  const go = async () => { const r = await api("GET", "/search?limit=10&offset=" + offset + "&type=" + type.value + "&q=" + encodeURIComponent(q.value));
+    found = found.concat(r[type.value + "s"].items); out.replaceChildren(items(found), btn("More results", () => { offset += 10; return go(); })); };
+  const start = () => { offset = 0; found = []; return go(); };
+  q.onkeydown = e => { if (e.key === "Enter") run(start)(); };
+  m.replaceChildren(h("div", {className:"row"}, q, type, btn("Search", start, "go")), out);
+}
+function picker(m, title, options){
+  const out = h("div");
+  m.replaceChildren(h("h2", {}, title), h("div", {className:"row"}, options.map(([label, fn]) => btn(label, async () => {
+    const list = await fn();
+    const songs = list.filter(x => x?.type === "track");
+    out.replaceChildren(h("div", {className:"row"}, songs.length ? shareButtons(label, () => songs) : null), items(list));
+  }))), out);
+}
+const viewLibrary = async m => picker(m, "Your library", [
+  ["Liked Songs", async () => (await all("/me/tracks?limit=50")).map(e => e.track)],
+  ["Albums", async () => (await all("/me/albums?limit=50")).map(e => e.album)],
+  ["Followed artists", () => all("/me/following?type=artist&limit=50", j => j.artists)],
+  ["Shows", async () => (await all("/me/shows?limit=50")).map(e => e.show)],
+  ["Episodes", async () => (await all("/me/episodes?limit=50")).map(e => e.episode)],
+  ["Audiobooks", () => all("/me/audiobooks?limit=50")]]);
+const viewStats = async m => picker(m, "Listening", [
+  ["Recently played", async () => (await api("GET", "/me/player/recently-played?limit=50")).items.map(e => e.track)],
+  ...["tracks","artists"].flatMap(k => [["short_term","4 weeks"],["medium_term","6 months"],["long_term","long term"]].map(([r,l]) =>
+    ["Top " + k + " (" + l + ")", async () => (await api("GET", "/me/top/" + k + "?limit=50&time_range=" + r)).items]))]);
+
+/* ---------- Player ---------- */
+async function viewPlayer(m){
+  const state = await api("GET", "/me/player");
+  const devices = (await api("GET", "/me/player/devices")).devices;
+  const act = (method, path, body) => async () => { await api(method, "/me/player" + path, body); await sleep(600); await viewPlayer(m); };
+  const vol = h("input", {type:"range", min:0, max:100, value:state?.device?.volume_percent ?? 50});
+  vol.onchange = run(() => api("PUT", "/me/player/volume?volume_percent=" + vol.value));
+  const seek = h("input", {type:"range", min:0, max:state?.item?.duration_ms || 0, value:state?.progress_ms || 0, style:"width:300px"});
+  seek.onchange = run(() => api("PUT", "/me/player/seek?position_ms=" + seek.value));
+  const nextRepeat = {off:"context", context:"track", track:"off"}[state?.repeat_state || "off"];
+  const queue = h("div");
+  m.replaceChildren(h("h2", {}, "Player"),
+    h("p", {}, state?.item ? [link(state.item), " by " + who(state.item)] : "Nothing is playing. Open Spotify on a device first."),
+    h("div", {className:"row"}, btn("Previous", act("POST","/previous")), btn(state?.is_playing ? "Pause" : "Play", act("PUT", state?.is_playing ? "/pause" : "/play"), "go"),
+      btn("Next", act("POST","/next")), btn("Shuffle: " + (state?.shuffle_state ? "on" : "off"), act("PUT","/shuffle?state=" + !state?.shuffle_state)),
+      btn("Repeat: " + (state?.repeat_state || "off"), act("PUT","/repeat?state=" + nextRepeat)), btn("Refresh", () => viewPlayer(m))),
+    h("div", {className:"row"}, "Position", seek), h("div", {className:"row"}, "Volume", vol),
+    table(["Device","Type",""], devices.map(d => [d.name + (d.is_active ? " (active)" : ""), d.type, btn("Play here", act("PUT", "", {device_ids:[d.id]}))])),
+    btn("Show queue", async () => { const r = await api("GET", "/me/player/queue"); queue.replaceChildren(items(r.queue)); }), queue);
+}
+
+/* ---------- Explorer: anything else in the API ---------- */
+async function viewExplorer(m){
+  const presets = [["GET","/me"],["GET","/tracks/{id}"],["GET","/artists/{id}"],["GET","/artists/{id}/albums"],["GET","/albums/{id}"],
+    ["GET","/albums/{id}/tracks"],["GET","/shows/{id}/episodes"],["GET","/episodes/{id}"],["GET","/audiobooks/{id}"],["GET","/chapters/{id}"],
+    ["GET","/playlists/{id}/images"],["GET","/me/library/contains?uris=spotify:track:{id}"]];
+  const method = h("select", {}, ["GET","POST","PUT","DELETE"].map(x => h("option", {}, x)));
+  const path = h("input", {value:"/me", size:60}), body = h("textarea", {placeholder:"JSON body (optional)", style:"min-height:80px"}), out = h("pre");
+  const preset = h("select", {onchange:() => { const [a,b] = presets[preset.value]; method.value = a; path.value = b; }}, presets.map((p,i) => h("option", {value:i}, p.join(" "))));
+  m.replaceChildren(h("h2", {}, "API explorer"), h("div", {className:"row"}, "Examples", preset),
+    h("div", {className:"row"}, method, path, btn("Send", async () => {
+      if (method.value !== "GET" && !confirm(method.value + " changes your account. Send it?")) return;
+      out.textContent = JSON.stringify(await api(method.value, path.value, body.value.trim() ? JSON.parse(body.value) : undefined), null, 2); }, "go")), body, out);
+}
+
+/* ---------- setup and navigation ---------- */
+const VIEWS = {"Playlists":viewPlaylists, "Paste in":viewPaste, "Export copy":viewExport, "Search":viewSearch,
+  "Library":viewLibrary, "Stats":viewStats, "Player":viewPlayer, "Explorer":viewExplorer};
+function show(name){
+  [...$("nav").children].forEach(b => b.className = b.textContent === name ? "on" : "");
+  const box = h("div"); $("main").replaceChildren(box); return VIEWS[name](box);
+}
+function setup(){
+  const id = h("input", {placeholder:"Client ID", size:40, value:store.get("clientId") || ""});
+  $("main").replaceChildren(h("h2", {}, "One-time setup"), h("ol", {},
+    h("li", {}, "Open ", h("a", {href:"https://developer.spotify.com/dashboard", target:"_blank", rel:"noopener"}, "the Spotify developer dashboard"), " and create an app (Web API)."),
+    h("li", {}, "Add this exact Redirect URI: ", h("code", {}, REDIRECT)),
+    h("li", {}, "Copy the Client ID into the box below. You do not need the Client Secret.")),
+    h("div", {className:"row"}, id, btn("Sign in with Spotify", async () => {
+      if (!id.value.trim()) throw new Error("Paste your Client ID first");
+      store.set("clientId", id.value.trim()); await login(); }, "go")));
+}
+run(async () => {
+  const q = new URLSearchParams(location.search), saved = store.get("pkce");
+  if (q.has("code") || q.has("error")) {
+    history.replaceState(null, "", location.pathname);
+    if (q.get("error")) throw new Error(q.get("error"));
+    if (!saved || q.get("state") !== saved.state) throw new Error("Sign-in check failed. Reload and try again.");
+    await tokenRequest({grant_type:"authorization_code", code:q.get("code"), redirect_uri:REDIRECT, client_id:store.get("clientId"), code_verifier:saved.verifier});
+    store.del("pkce");
+  }
+  if (!store.get("token")) return setup();
+  $("nav").replaceChildren(...Object.keys(VIEWS).map(n => btn(n, () => show(n))), btn("Sign out", () => { store.del("token"); location.reload(); }));
+  await show("Playlists");
+})();
+</script></body></html>
